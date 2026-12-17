@@ -1,0 +1,193 @@
+#!/usr/bin/env python3
+import argparse
+import mimetypes
+import os
+import smtplib
+import ssl
+import sys
+from email.message import EmailMessage
+from email.utils import formataddr, make_msgid, formatdate
+from pathlib import Path
+
+DEFAULT_ENV = Path(__file__).resolve().parent / ".env"
+
+
+class ConfigError(Exception):
+    pass
+
+
+def load_env(path):
+    values = {}
+    if not path.is_file():
+        return values
+    for raw in path.read_text(encoding="utf-8").splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export "):]
+        key, _, value = line.partition("=")
+        key = key.strip()
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
+            value = value[1:-1]
+        values[key] = value
+    return values
+
+
+def build_config(env_path, explicit):
+    if explicit and not env_path.is_file():
+        raise ConfigError(f"arquivo de configuração não encontrado: {env_path}")
+    file_values = load_env(env_path)
+
+    def get(key, default=""):
+        return os.environ.get(key) or file_values.get(key) or default
+
+    host = get("SMTP_HOST")
+    if not host:
+        raise ConfigError(f"SMTP_HOST não definido (procurado em {env_path} e no ambiente)")
+    port_raw = get("SMTP_PORT", "587")
+    try:
+        port = int(port_raw)
+    except ValueError:
+        raise ConfigError(f"SMTP_PORT inválido: {port_raw}")
+    security = get("SMTP_SECURITY", "starttls").lower()
+    if security not in ("starttls", "ssl", "none"):
+        raise ConfigError(f"SMTP_SECURITY deve ser starttls, ssl ou none (recebido: {security})")
+    user = get("SMTP_USER")
+    sender = get("SMTP_FROM", user)
+    if not sender:
+        raise ConfigError("defina SMTP_FROM ou SMTP_USER para o remetente")
+    return {
+        "host": host,
+        "port": port,
+        "user": user,
+        "password": get("SMTP_PASSWORD"),
+        "security": security,
+        "from": sender,
+        "from_name": get("SMTP_FROM_NAME"),
+    }
+
+
+def split_addresses(items):
+    result = []
+    for item in items or []:
+        result.extend(part.strip() for part in item.split(",") if part.strip())
+    return result
+
+
+def read_body(args):
+    if args.body is not None:
+        return args.body
+    if args.body_file:
+        path = Path(args.body_file).expanduser()
+        if not path.is_file():
+            raise ConfigError(f"arquivo do corpo não encontrado: {path}")
+        return path.read_text(encoding="utf-8")
+    if not sys.stdin.isatty():
+        return sys.stdin.read()
+    return ""
+
+
+def build_message(config, args, to, cc, bcc, body):
+    msg = EmailMessage()
+    sender = formataddr((config["from_name"], config["from"])) if config["from_name"] else config["from"]
+    msg["From"] = sender
+    msg["To"] = ", ".join(to)
+    if cc:
+        msg["Cc"] = ", ".join(cc)
+    if args.reply_to:
+        msg["Reply-To"] = args.reply_to
+    msg["Subject"] = args.subject
+    msg["Date"] = formatdate(localtime=True)
+    msg["Message-ID"] = make_msgid(domain=config["from"].rpartition("@")[2] or None)
+    if args.html:
+        msg.set_content("Este e-mail contém HTML. Use um cliente que suporte HTML para visualizá-lo.")
+        msg.add_alternative(body, subtype="html")
+    else:
+        msg.set_content(body)
+    for item in args.attach or []:
+        path = Path(item).expanduser()
+        if not path.is_file():
+            raise ConfigError(f"anexo não encontrado: {path}")
+        ctype, encoding = mimetypes.guess_type(path.name)
+        if ctype is None or encoding is not None:
+            ctype = "application/octet-stream"
+        maintype, subtype = ctype.split("/", 1)
+        msg.add_attachment(path.read_bytes(), maintype=maintype, subtype=subtype, filename=path.name)
+    return msg
+
+
+def send(config, msg, recipients):
+    context = ssl.create_default_context()
+    if config["security"] == "ssl":
+        server = smtplib.SMTP_SSL(config["host"], config["port"], timeout=30, context=context)
+    else:
+        server = smtplib.SMTP(config["host"], config["port"], timeout=30)
+    with server:
+        if config["security"] == "starttls":
+            server.starttls(context=context)
+        if config["user"]:
+            server.login(config["user"], config["password"])
+        server.send_message(msg, from_addr=config["from"], to_addrs=recipients)
+
+
+def parse_args():
+    parser = argparse.ArgumentParser(
+        prog="smtp-send",
+        description="Envia um e-mail via SMTP usando a configuração do .env.",
+    )
+    parser.add_argument("--to", action="append", required=True, help="destinatário (repita ou separe por vírgula)")
+    parser.add_argument("--cc", action="append", help="cópia (repita ou separe por vírgula)")
+    parser.add_argument("--bcc", action="append", help="cópia oculta (repita ou separe por vírgula)")
+    parser.add_argument("-s", "--subject", required=True, help="assunto")
+    body = parser.add_mutually_exclusive_group()
+    body.add_argument("-b", "--body", help="corpo da mensagem")
+    body.add_argument("-f", "--body-file", help="arquivo com o corpo da mensagem")
+    parser.add_argument("--html", action="store_true", help="envia o corpo como HTML")
+    parser.add_argument("-a", "--attach", action="append", help="arquivo para anexar (repetível)")
+    parser.add_argument("--reply-to", help="endereço de resposta")
+    parser.add_argument("--env", help=f"caminho do .env (padrão: {DEFAULT_ENV})")
+    parser.add_argument("--dry-run", action="store_true", help="mostra a mensagem sem enviar")
+    return parser.parse_args()
+
+
+def main():
+    args = parse_args()
+    env_path = Path(args.env).expanduser() if args.env else DEFAULT_ENV
+    try:
+        config = build_config(env_path, explicit=bool(args.env))
+        to = split_addresses(args.to)
+        cc = split_addresses(args.cc)
+        bcc = split_addresses(args.bcc)
+        if not to:
+            raise ConfigError("informe ao menos um destinatário em --to")
+        body = read_body(args)
+        msg = build_message(config, args, to, cc, bcc, body)
+        recipients = to + cc + bcc
+        if args.dry_run:
+            print(msg.as_string())
+            if bcc:
+                print(f"[Bcc: {', '.join(bcc)}]")
+            print(f"[dry-run] nada foi enviado ({config['host']}:{config['port']}, {config['security']})", file=sys.stderr)
+            return 0
+    except (ConfigError, OSError) as exc:
+        print(f"erro: {exc}", file=sys.stderr)
+        return 1
+    try:
+        send(config, msg, recipients)
+    except smtplib.SMTPAuthenticationError as exc:
+        print(f"erro: autenticação recusada pelo servidor ({exc.smtp_code})", file=sys.stderr)
+        return 1
+    except smtplib.SMTPException as exc:
+        print(f"erro SMTP: {exc}", file=sys.stderr)
+        return 1
+    except OSError as exc:
+        print(f"erro de conexão com {config['host']}:{config['port']}: {exc}", file=sys.stderr)
+        return 1
+    print(f"Enviado para {', '.join(recipients)}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

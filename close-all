@@ -1,0 +1,160 @@
+#!/bin/bash
+# Fecha programas e serviços para depois suspender o notebook "limpo".
+#   close-all            fecha tudo (sem senha, funciona por atalho de teclado)
+#   close-all --dry-run  só mostra o que seria fechado
+#   close-all --restore  religa os serviços
+#   close-all --install  uma única vez: libera os comandos de root sem senha
+# Por atalho (sem terminal) o resultado sai em notificação e em ~/.cache/close-all.log
+
+SERVICOS=(docker.socket docker containerd mysql postgresql@16-main redis-server
+          php7.4-fpm php8.2-fpm php8.3-fpm)
+# Programas que podem ficar rodando sem terminal (nomes de processo)
+PROGRAMAS='chrome|chromium|firefox|code|zed|claude|codex|cursor-agent|opencode|hermes|aphel|aphel-plugin|node|bun|npm.*|cargo|rustc|java|adb|scrcpy|godot|qemu-system.*|emulator'
+
+SYSTEMCTL=/usr/bin/systemctl
+VERACRYPT=/usr/bin/veracrypt
+REGRA=/etc/sudoers.d/close-all
+
+# Libera sem senha somente estes três comandos, com estes argumentos exatos
+instalar() {
+    local tmp
+    tmp=$(mktemp) || exit 1
+    printf '%s ALL=(root) NOPASSWD: %s, %s, %s\n' "$USER" \
+        "$SYSTEMCTL stop ${SERVICOS[*]}" \
+        "$SYSTEMCTL start ${SERVICOS[*]}" \
+        "$VERACRYPT --text --dismount" > "$tmp"
+    sudo visudo -cf "$tmp" && sudo install -m 440 -o root -g root "$tmp" "$REGRA"
+    local status=$?
+    rm -f "$tmp"
+    exit $status
+}
+
+TESTAR=0
+case "$1" in
+    "") ;;
+    --dry-run) TESTAR=1 ;;
+    --restore) exec sudo -n "$SYSTEMCTL" start "${SERVICOS[@]}" ;;
+    --install) instalar ;;
+    *) echo "uso: close-all [--dry-run|--restore|--install]"; exit 1 ;;
+esac
+
+INTERATIVO=0
+[ -t 0 ] && INTERATIVO=1
+
+avisar() {
+    echo "$1"
+    [ "$INTERATIVO" = 1 ] || notify-send "close-all" "$1"
+}
+
+if [ "$TESTAR" = 0 ]; then
+    if [ -n "$CLAUDECODE" ]; then
+        echo "Rode fora do Claude: aqui dentro o script mataria a si mesmo."
+        exit 1
+    fi
+    if [ "$INTERATIVO" = 0 ]; then
+        mkdir -p ~/.cache
+        exec > ~/.cache/close-all.log 2>&1
+    fi
+    # Evita duas execuções se o atalho for apertado duas vezes
+    exec 9> "${XDG_RUNTIME_DIR:-/tmp}/close-all.lock"
+    flock -n 9 || exit 0
+    trap '' HUP
+    avisar "Fechando tudo, aguarde o aviso final..."
+fi
+
+# Este script e os processos acima dele (shell, terminal) nunca são encerrados
+PROTEGIDOS=" "
+p=$$
+while [ "${p:-0}" -gt 1 ]; do
+    PROTEGIDOS+="$p "
+    p=$(ps -o ppid= -p "$p" | tr -d ' ')
+done
+MEU_TTY=$(ps -o tty= -p $$ | tr -d ' ')
+
+descendentes() {
+    local filho
+    for filho in $(pgrep -P "$1"); do
+        echo "$filho"
+        descendentes "$filho"
+    done
+}
+
+# Tudo que roda em outros terminais, os programas da lista e os filhos deles
+alvos() {
+    local pid
+    {
+        ps -u "$USER" -o pid=,tty= | awk -v meu="$MEU_TTY" '$2 ~ /^pts/ && $2 != meu {print $1}'
+        pgrep -u "$USER" -x "$PROGRAMAS"
+    } | while read -r pid; do
+        echo "$pid"
+        descendentes "$pid"
+    done | sort -un | while read -r pid; do
+        [[ "$PROTEGIDOS" == *" $pid "* ]] || echo "$pid"
+    done
+}
+
+janelas() {
+    wmctrl -lx | awk '$2 != -1 && $3 !~ /nemo-desktop|wezterm/'
+}
+
+if [ "$TESTAR" = 1 ]; then
+    echo "== Janelas";    janelas
+    echo "== Processos";  for pid in $(alvos); do ps -o pid=,tty=,args= -p "$pid" | cut -c1-100; done
+    echo "== Containers"; docker ps --format '{{.Names}}' 2>/dev/null
+    echo "== Flatpak";    flatpak ps --columns=application | grep -v wezterm
+    echo "== Volumes VeraCrypt"; findmnt -rno TARGET | grep '^/media/veracrypt'
+    echo "== Serviços ativos"
+    for s in "${SERVICOS[@]}"; do systemctl is-active -q "$s" && echo "$s"; done
+    exit 0
+fi
+
+problemas=""
+echo "Fechando janelas..."
+# Pede para fechar (não força), assim o programa pode perguntar se quer salvar
+janelas | awk '{print $1}' | while read -r id; do wmctrl -ic "$id"; done
+sleep 5
+if [ "$INTERATIVO" = 1 ] && [ -n "$(janelas)" ]; then
+    echo "Ainda há janelas abertas:"
+    janelas
+    read -rp "Salve ou feche o que precisar e aperte Enter (Ctrl+C cancela)... "
+fi
+
+echo "Parando containers..."
+ids=$(docker ps -q 2>/dev/null)
+[ -n "$ids" ] && docker stop $ids >/dev/null
+
+echo "Encerrando programas..."
+pids=$(alvos)
+if [ -n "$pids" ]; then
+    kill -TERM $pids 2>/dev/null
+    kill -HUP $pids 2>/dev/null   # shells interativos ignoram TERM
+    sleep 5
+fi
+# Por atalho não há terminal a preservar, então o WezTerm também fecha
+manter='^$'
+[ "$INTERATIVO" = 1 ] && manter=wezterm
+for app in $(flatpak ps --columns=application | grep -v "$manter" | sort -u); do
+    flatpak kill "$app"
+done
+
+if findmnt -rno TARGET | grep -q '^/media/veracrypt'; then
+    echo "Desmontando volumes VeraCrypt..."
+    sudo -n "$VERACRYPT" --text --dismount || problemas+=" VeraCrypt continua montado."
+fi
+
+echo "Parando serviços..."
+sudo -n "$SYSTEMCTL" stop "${SERVICOS[@]}" || problemas+=" Serviços não foram parados (rode close-all --install)."
+
+sync
+restantes=$(alvos)
+if [ -n "$restantes" ]; then
+    echo "Continuam rodando:"
+    for pid in $restantes; do ps -o pid=,args= -p "$pid" | cut -c1-100; done
+    problemas+=" Há processos que não fecharam."
+fi
+[ -n "$(janelas)" ] && problemas+=" Há janelas abertas."
+if [ -n "$problemas" ]; then
+    avisar "Terminou com pendências:$problemas"
+    exit 1
+fi
+avisar "Pronto, pode fechar a tampa."
